@@ -576,7 +576,16 @@ def resolve_weather_targets(
         except Exception as error:
             # Nếu yêu cầu nhiều tọa độ cùng lúc lỗi, thử từng điểm độc lập.
             # Nhờ vậy lỗi tại Nhà riêng/GPS không làm mất kết quả của điểm còn lại.
-            app.logger.warning("Open-Meteo batch lỗi, thử từng vị trí: %s", error)
+            if isinstance(error, WeatherProviderError):
+                app.logger.warning(
+                    "Open-Meteo batch lỗi | provider=%s | status=%s | public=%s | technical=%s",
+                    error.provider,
+                    error.status,
+                    error.public_message,
+                    error.technical_message,
+                )
+            else:
+                app.logger.exception("Open-Meteo batch lỗi không xác định")
             events.append("Yêu cầu thời tiết nhiều vị trí gặp lỗi; đang thử riêng từng vị trí.")
             retry_targets = list(missing)
             failed: list[tuple[str, float, float]] = []
@@ -597,7 +606,19 @@ def resolve_weather_targets(
                         results[name] = weather
                         cache_flags[name] = False
                     except Exception as retry_error:
-                        app.logger.warning("Open-Meteo lỗi tại %s: %s", target[0], retry_error)
+                        if isinstance(retry_error, WeatherProviderError):
+                            app.logger.warning(
+                                "Open-Meteo lỗi tại %s | provider=%s | status=%s | public=%s | technical=%s",
+                                target[0],
+                                retry_error.provider,
+                                retry_error.status,
+                                retry_error.public_message,
+                                retry_error.technical_message,
+                            )
+                        else:
+                            app.logger.exception(
+                                "Open-Meteo lỗi không xác định tại %s", target[0]
+                            )
                         failed.append(target)
             missing = failed
 
