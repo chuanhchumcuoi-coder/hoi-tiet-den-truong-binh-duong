@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parent
 DATA_FILE = ROOT / "data" / "schools.json"
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
-OPEN_METEO_TIMEOUT_SECONDS = 7.0
+OPEN_METEO_TIMEOUT_SECONDS = 20.0
 # Chỉ dùng cache Open-Meteo cũ tối đa 15 phút và luôn ghi rõ đã cũ.
 LAST_GOOD_MAX_AGE_MINUTES = 15
 VIETNAM_TZ = timezone(timedelta(hours=7), name="UTC+07:00")
