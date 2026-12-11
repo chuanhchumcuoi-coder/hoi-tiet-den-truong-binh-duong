@@ -4,9 +4,10 @@ WebApp hiển thị linh hoạt một hoặc hai vị trí, chỉ sử dụng Op
 - Vị trí GPS của học sinh.
 - Trường học đang được chọn.
 
-Thời tiết chỉ lấy từ Open-Meteo theo GPS. Khi API không phản hồi,
-ứng dụng báo lỗi hoặc hiển thị dữ liệu Open-Meteo gần nhất có ghi nhãn cũ.
-Chu kỳ kiểm tra 5 phút không phải chu kỳ cập nhật của mô hình khí tượng.
+Thời tiết lấy từ Open-Meteo theo GPS. Khi API lỗi/hết quota, ứng dụng hiển thị
+dữ liệu Open-Meteo gần nhất có ghi nhãn cũ; HTTP 429 được khóa đến ngày kế tiếp
+để tránh retry làm tiêu hao request. Chu kỳ kiểm tra 5 phút không phải chu kỳ
+cập nhật của mô hình khí tượng.
 """
 
 from __future__ import annotations
@@ -36,9 +37,12 @@ ROOT = Path(__file__).resolve().parent
 DATA_FILE = ROOT / "data" / "schools.json"
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
-OPEN_METEO_TIMEOUT_SECONDS = 20.0
-# Chỉ dùng cache Open-Meteo cũ tối đa 15 phút và luôn ghi rõ đã cũ.
-LAST_GOOD_MAX_AGE_MINUTES = 15
+OPEN_METEO_TIMEOUT_SECONDS = 7.0
+# Khi Open-Meteo hết quota ngày, giữ dữ liệu gần nhất tối đa 24 giờ
+# và luôn gắn nhãn dữ liệu cũ để giao diện không hiểu nhầm là dữ liệu trực tiếp.
+LAST_GOOD_MAX_AGE_MINUTES = 24 * 60
+# HTTP 429 do hết quota ngày: ngừng gọi API đến 00:05 giờ Việt Nam ngày kế tiếp.
+OPEN_METEO_QUOTA_BLOCKED_UNTIL: datetime | None = None
 VIETNAM_TZ = timezone(timedelta(hours=7), name="UTC+07:00")
 WEATHER_INTERVAL_MINUTES = 5
 
@@ -283,7 +287,9 @@ def fetch_json_source(
             detail = error.read().decode("utf-8", errors="replace")[:400]
         except Exception:
             pass
-        if error.code in (429, 500, 502, 503, 504):
+        if error.code == 429:
+            public = f"{provider} đã hết hạn mức request trong ngày (HTTP 429)"
+        elif error.code in (500, 502, 503, 504):
             public = f"{provider} đang bận hoặc quá tải"
         else:
             public = f"{provider} tạm thời không phản hồi"
@@ -369,10 +375,13 @@ def open_meteo_batch_request(points: list[tuple[float, float]]) -> list[dict[str
                 "Một phần tử phản hồi không phải JSON object",
             )
         if payload_item.get("error"):
+            reason = str(payload_item.get("reason") or payload_item)
+            is_quota = "daily api request limit exceeded" in reason.lower()
             raise WeatherProviderError(
                 "Open-Meteo",
-                "Open-Meteo đang bận hoặc báo lỗi",
-                str(payload_item.get("reason") or payload_item),
+                "Open-Meteo đã hết hạn mức request trong ngày" if is_quota else "Open-Meteo đang bận hoặc báo lỗi",
+                reason,
+                status=429 if is_quota else None,
             )
         result.append(payload_item)
     return result
@@ -540,14 +549,18 @@ def cleanup_weather_cache(active_slot: datetime) -> None:
             LAST_GOOD_WEATHER.pop(key, None)
 
 
+def _quota_block_until_next_day(now: datetime | None = None) -> datetime:
+    """Thời điểm cho phép thử lại sau khi quota ngày được làm mới."""
+    moment = now or datetime.now(VIETNAM_TZ)
+    return (moment + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
+
+
 def resolve_weather_targets(
     targets: dict[str, tuple[float, float]],
     slot: datetime,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, bool], dict[str, str], list[str]]:
-    """Chỉ dùng Open-Meteo: cache theo mốc → API → cache Open-Meteo có nhãn cũ.
-
-    Không dùng nguồn dự phòng khác và không tự suy diễn thông số khi API thất bại.
-    """
+    """Cache theo mốc; khóa request đến ngày kế tiếp khi Open-Meteo trả HTTP 429."""
+    global OPEN_METEO_QUOTA_BLOCKED_UNTIL
     results: dict[str, dict[str, Any]] = {}
     cache_flags: dict[str, bool] = {}
     errors: dict[str, str] = {}
@@ -555,16 +568,20 @@ def resolve_weather_targets(
     missing: list[tuple[str, float, float]] = []
 
     for name, (lat, lon) in targets.items():
-        key = weather_cache_key(slot, lat, lon)
         with WEATHER_CACHE_LOCK:
-            cached = WEATHER_CACHE.get(key)
+            cached = WEATHER_CACHE.get(weather_cache_key(slot, lat, lon))
         if isinstance(cached, dict):
             results[name] = copy.deepcopy(cached)
             cache_flags[name] = True
         else:
             missing.append((name, lat, lon))
 
-    if missing:
+    now = datetime.now(VIETNAM_TZ)
+    if OPEN_METEO_QUOTA_BLOCKED_UNTIL and now >= OPEN_METEO_QUOTA_BLOCKED_UNTIL:
+        OPEN_METEO_QUOTA_BLOCKED_UNTIL = None
+    quota_blocked = bool(OPEN_METEO_QUOTA_BLOCKED_UNTIL and now < OPEN_METEO_QUOTA_BLOCKED_UNTIL)
+
+    if missing and not quota_blocked:
         try:
             payloads = open_meteo_batch_request([(lat, lon) for _, lat, lon in missing])
             for (name, lat, lon), payload in zip(missing, payloads):
@@ -573,54 +590,46 @@ def resolve_weather_targets(
                 results[name] = weather
                 cache_flags[name] = False
             missing = []
-        except Exception as error:
-            # Nếu yêu cầu nhiều tọa độ cùng lúc lỗi, thử từng điểm độc lập.
-            # Nhờ vậy lỗi tại Nhà riêng/GPS không làm mất kết quả của điểm còn lại.
-            if isinstance(error, WeatherProviderError):
-                app.logger.warning(
-                    "Open-Meteo batch lỗi | provider=%s | status=%s | public=%s | technical=%s",
-                    error.provider,
-                    error.status,
-                    error.public_message,
-                    error.technical_message,
-                )
+        except WeatherProviderError as error:
+            is_quota = error.status == 429 or "daily api request limit exceeded" in error.technical_message.lower()
+            if is_quota:
+                OPEN_METEO_QUOTA_BLOCKED_UNTIL = _quota_block_until_next_day()
+                quota_blocked = True
+                events.append("Open-Meteo đã hết quota hôm nay; tạm dừng gọi API để tránh phát sinh request vô ích.")
+                app.logger.warning("Open-Meteo hết quota ngày; khóa request đến %s: %s",
+                                   OPEN_METEO_QUOTA_BLOCKED_UNTIL.isoformat(), error)
             else:
-                app.logger.exception("Open-Meteo batch lỗi không xác định")
-            events.append("Yêu cầu thời tiết nhiều vị trí gặp lỗi; đang thử riêng từng vị trí.")
-            retry_targets = list(missing)
-            failed: list[tuple[str, float, float]] = []
+                app.logger.warning("Open-Meteo batch lỗi, thử riêng từng vị trí: %s", error)
+                retry_targets = list(missing)
+                failed: list[tuple[str, float, float]] = []
 
-            def fetch_one(target: tuple[str, float, float]):
-                name, lat, lon = target
-                payload = open_meteo_batch_request([(lat, lon)])[0]
-                return name, lat, lon, normalize_open_meteo(payload, lat, lon)
+                def fetch_one(target: tuple[str, float, float]):
+                    name, lat, lon = target
+                    payload = open_meteo_batch_request([(lat, lon)])[0]
+                    return name, lat, lon, normalize_open_meteo(payload, lat, lon)
 
-            # Chạy song song để không cộng dồn thời gian chờ của từng tọa độ.
-            with ThreadPoolExecutor(max_workers=min(4, len(retry_targets))) as pool:
-                futures = {pool.submit(fetch_one, target): target for target in retry_targets}
-                for future in as_completed(futures):
-                    target = futures[future]
-                    try:
-                        name, lat, lon, weather = future.result()
-                        store_weather_result(slot, lat, lon, weather)
-                        results[name] = weather
-                        cache_flags[name] = False
-                    except Exception as retry_error:
-                        if isinstance(retry_error, WeatherProviderError):
-                            app.logger.warning(
-                                "Open-Meteo lỗi tại %s | provider=%s | status=%s | public=%s | technical=%s",
-                                target[0],
-                                retry_error.provider,
-                                retry_error.status,
-                                retry_error.public_message,
-                                retry_error.technical_message,
-                            )
-                        else:
-                            app.logger.exception(
-                                "Open-Meteo lỗi không xác định tại %s", target[0]
-                            )
-                        failed.append(target)
-            missing = failed
+                with ThreadPoolExecutor(max_workers=min(4, len(retry_targets))) as pool:
+                    futures = {pool.submit(fetch_one, target): target for target in retry_targets}
+                    for future in as_completed(futures):
+                        target = futures[future]
+                        try:
+                            name, lat, lon, weather = future.result()
+                            store_weather_result(slot, lat, lon, weather)
+                            results[name] = weather
+                            cache_flags[name] = False
+                        except Exception as retry_error:
+                            app.logger.warning("Open-Meteo lỗi tại %s: %s", target[0], retry_error)
+                            if isinstance(retry_error, WeatherProviderError) and retry_error.status == 429:
+                                OPEN_METEO_QUOTA_BLOCKED_UNTIL = _quota_block_until_next_day()
+                                quota_blocked = True
+                            failed.append(target)
+                missing = failed
+        except Exception as error:
+            app.logger.exception("Open-Meteo batch lỗi không xác định: %s", error)
+            events.append("Nguồn thời tiết gặp lỗi; đang dùng dữ liệu gần nhất nếu có.")
+
+    if missing and quota_blocked:
+        events.append("Đang dùng dữ liệu Open-Meteo đã lưu; API sẽ được thử lại sau khi quota ngày làm mới.")
 
     for name, lat, lon in missing:
         stale = latest_good_weather(lat, lon)
@@ -629,7 +638,11 @@ def resolve_weather_targets(
             cache_flags[name] = True
             events.append("Dữ liệu Open-Meteo lấy trước đó, đã đánh dấu cũ.")
         else:
-            errors[name] = "Chưa lấy được dữ liệu Open-Meteo. Hãy thử lại sau ít phút."
+            errors[name] = (
+                "Open-Meteo đã hết quota request hôm nay. Chưa có dữ liệu lưu gần đây; vui lòng thử lại sau 00:05 ngày mai."
+                if quota_blocked else
+                "Chưa lấy được dữ liệu Open-Meteo. Hãy thử lại sau ít phút."
+            )
 
     cleanup_weather_cache(slot)
     return results, cache_flags, errors, list(dict.fromkeys(events))
@@ -831,7 +844,7 @@ def weather_info():
             })),
             "url": "https://open-meteo.com/",
             "type": "Dữ liệu mô hình thời tiết gần thời gian thực và dự báo",
-            "note": "Dữ liệu mô hình Open-Meteo theo tọa độ GPS. Nếu nguồn tạm lỗi, chỉ hiển thị dữ liệu Open-Meteo cũ có ghi rõ thời gian hoặc thông báo chưa lấy được dữ liệu.",
+            "note": "Dữ liệu mô hình Open-Meteo theo tọa độ GPS. Khi hết quota HTTP 429, ứng dụng tạm ngừng gọi API đến ngày kế tiếp và hiển thị dữ liệu Open-Meteo đã lưu có ghi rõ thời gian.",
         },
         "provider_events": provider_events,
         "schedule": {

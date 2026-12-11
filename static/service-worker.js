@@ -1,6 +1,6 @@
 // V14: Cache only the app shell/static icons, NEVER weather or any API result.
 // This prevents stale API data being replayed as if current when offline.
-const CACHE_NAME = 'duong-den-truong-an-toan-v14-4-weather-fix';
+const CACHE_NAME = 'duong-den-truong-an-toan-v14-3-saved-home';
 const STATIC_ASSETS = [
   '/',
   '/static/logo-web-icon.png',

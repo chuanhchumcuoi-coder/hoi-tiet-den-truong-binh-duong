@@ -3308,7 +3308,7 @@
       const weatherTimeoutId = window.setTimeout(() => {
         weatherTimedOut = true;
         controller.abort();
-      }, 50000);
+      }, 12000);
 
       try {
         const payload = await fetchJson(`/api/weather-info?${params.toString()}`, {
