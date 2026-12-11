@@ -411,6 +411,31 @@ def met_no_symbol_to_wmo(symbol: str) -> tuple[int, int]:
     return 0, 1
 
 
+def estimate_apparent_temperature_c(temperature_c: Any, humidity_percent: Any, wind_speed_kmh: Any) -> float | None:
+    """Ước tính nhiệt độ cảm nhận theo công thức apparent temperature (°C).
+
+    Dùng khi nhà cung cấp dự phòng không trả apparent_temperature trực tiếp.
+    Cần đủ nhiệt độ, độ ẩm và tốc độ gió; không tự bịa dữ liệu thiếu.
+    """
+    temp = finite_or_none(temperature_c)
+    humidity = finite_or_none(humidity_percent)
+    wind_kmh = finite_or_none(wind_speed_kmh)
+    if temp is None or humidity is None or wind_kmh is None:
+        return None
+    humidity = max(0.0, min(100.0, humidity))
+    wind_ms = max(0.0, wind_kmh) / 3.6
+    # Áp suất hơi nước (hPa), sau đó tính apparent temperature.
+    import math
+    denominator = 237.7 + temp
+    if denominator == 0:
+        return None
+    vapor_pressure = (humidity / 100.0) * 6.105 * math.exp((17.27 * temp) / denominator)
+    apparent = temp + 0.33 * vapor_pressure - 0.70 * wind_ms - 4.0
+    if not math.isfinite(apparent):
+        return None
+    return round(apparent, 1)
+
+
 def met_no_request(lat: float, lon: float) -> dict[str, Any]:
     """Nguồn dự phòng độc lập Open-Meteo: MET Norway Locationforecast."""
     url = f"{MET_NO_URL}?{urlencode({'lat': f'{lat:.5f}', 'lon': f'{lon:.5f}'})}"
@@ -449,14 +474,17 @@ def met_no_request(lat: float, lon: float) -> dict[str, Any]:
             summary = row["data"].get("next_1_hours", {}).get("summary", {})
             fcode, fday = met_no_symbol_to_wmo(summary.get("symbol_code", ""))
             fdesc = weather_description(fcode, fday)
+            forecast_temp = finite_or_none(d.get("air_temperature"))
+            forecast_humidity = finite_or_none(d.get("relative_humidity"))
+            forecast_wind_kmh = (finite_or_none(d.get("wind_speed")) or 0) * 3.6
             forecast.append({
                 "time": moment.astimezone(VIETNAM_TZ).isoformat(timespec="minutes"),
-                "temperature_c": finite_or_none(d.get("air_temperature")),
-                "apparent_temperature_c": None,
-                "humidity_percent": finite_or_none(d.get("relative_humidity")),
+                "temperature_c": forecast_temp,
+                "apparent_temperature_c": estimate_apparent_temperature_c(forecast_temp, forecast_humidity, forecast_wind_kmh),
+                "humidity_percent": forecast_humidity,
                 "precipitation_probability_percent": None,
                 "precipitation_mm": finite_or_none(row["data"].get("next_1_hours", {}).get("details", {}).get("precipitation_amount")),
-                "wind_speed_kmh": (finite_or_none(d.get("wind_speed")) or 0) * 3.6,
+                "wind_speed_kmh": forecast_wind_kmh,
                 "weather_code": fcode,
                 "is_day": fday,
                 "condition": fdesc["label"],
@@ -464,6 +492,9 @@ def met_no_request(lat: float, lon: float) -> dict[str, Any]:
             })
             if len(forecast) == 2:
                 break
+        current_temp = finite_or_none(details.get("air_temperature"))
+        current_humidity = finite_or_none(details.get("relative_humidity"))
+        current_wind_kmh = (finite_or_none(details.get("wind_speed")) or 0) * 3.6
         return {
             "provider": {"name": "MET Norway", "url": "https://www.met.no/en", "is_fallback": True},
             "fetched_at": iso_local(datetime.now(VIETNAM_TZ)),
@@ -474,13 +505,13 @@ def met_no_request(lat: float, lon: float) -> dict[str, Any]:
             "source_time": source_time.astimezone(VIETNAM_TZ).isoformat(timespec="minutes"),
             "timezone": "Asia/Ho_Chi_Minh",
             "current": {
-                "temperature_c": finite_or_none(details.get("air_temperature")),
-                "apparent_temperature_c": None,
-                "humidity_percent": finite_or_none(details.get("relative_humidity")),
+                "temperature_c": current_temp,
+                "apparent_temperature_c": estimate_apparent_temperature_c(current_temp, current_humidity, current_wind_kmh),
+                "humidity_percent": current_humidity,
                 "precipitation_probability_percent": None,
                 "precipitation_mm": finite_or_none(next_data.get("precipitation_amount")),
                 "rain_mm": finite_or_none(next_data.get("precipitation_amount")),
-                "wind_speed_kmh": (finite_or_none(details.get("wind_speed")) or 0) * 3.6,
+                "wind_speed_kmh": current_wind_kmh,
                 "wind_direction_degrees": finite_or_none(details.get("wind_from_direction")),
                 "weather_code": code, "is_day": is_day,
                 "condition": descriptor["label"], "icon": descriptor["icon"],
