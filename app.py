@@ -788,7 +788,22 @@ def resolve_weather_targets(
         with WEATHER_CACHE_LOCK:
             cached = WEATHER_CACHE.get(weather_cache_key(slot, lat, lon))
         if isinstance(cached, dict):
-            results[name] = copy.deepcopy(cached)
+            cached_weather = copy.deepcopy(cached)
+            # Cache cũ có thể vẫn chứa "Chưa xác định". Bổ sung từ MET Norway
+            # ngay cả khi dữ liệu chính được lấy từ cache, rồi lưu lại kết quả đã bổ sung.
+            try:
+                cached_weather = fill_missing_weather_condition_from_fallback(
+                    cached_weather, lat, lon
+                )
+                current_cached = cached_weather.get("current") if isinstance(cached_weather.get("current"), dict) else {}
+                if current_cached.get("condition") and current_cached.get("condition") != "Chưa xác định":
+                    store_weather_result(slot, lat, lon, cached_weather)
+            except Exception as condition_fallback_error:
+                app.logger.warning(
+                    "Không bổ sung được tình trạng thời tiết cache từ MET Norway tại %s: %s",
+                    name, condition_fallback_error
+                )
+            results[name] = cached_weather
             cache_flags[name] = True
         else:
             missing.append((name, lat, lon))
