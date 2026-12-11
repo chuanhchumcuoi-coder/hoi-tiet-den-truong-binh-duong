@@ -751,6 +751,27 @@ def _quota_block_until_next_day(now: datetime | None = None) -> datetime:
     return (moment + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
 
 
+def fill_missing_weather_condition_from_fallback(weather: dict[str, Any], lat: float, lon: float) -> dict[str, Any]:
+    """Bổ sung riêng tình trạng thời tiết từ MET Norway nếu Open-Meteo thiếu mã/mô tả."""
+    current = weather.get("current") if isinstance(weather.get("current"), dict) else {}
+    code = int_or_none(current.get("weather_code"))
+    condition = str(current.get("condition") or "").strip()
+    if code is not None and condition and condition != "Chưa xác định":
+        return weather
+
+    backup = met_no_request(lat, lon)
+    backup_current = backup.get("current") if isinstance(backup.get("current"), dict) else {}
+    if backup_current.get("condition") and backup_current.get("condition") != "Chưa xác định":
+        current["weather_code"] = backup_current.get("weather_code")
+        current["condition"] = backup_current.get("condition")
+        current["icon"] = backup_current.get("icon")
+        current["is_day"] = backup_current.get("is_day")
+        weather["current"] = current
+        weather["condition_source"] = "MET Norway (bổ sung tình trạng thời tiết)"
+        weather["condition_source_url"] = "https://www.met.no/en"
+    return weather
+
+
 def resolve_weather_targets(
     targets: dict[str, tuple[float, float]],
     slot: datetime,
@@ -782,6 +803,13 @@ def resolve_weather_targets(
             payloads = open_meteo_batch_request([(lat, lon) for _, lat, lon in missing])
             for (name, lat, lon), payload in zip(missing, payloads):
                 weather = normalize_open_meteo(payload, lat, lon)
+                # Nếu nguồn chính thiếu tình trạng/mã thời tiết, hỏi nguồn dự phòng
+                # và chỉ lấy phần mô tả còn thiếu; giữ các chỉ số Open-Meteo hợp lệ.
+                try:
+                    weather = fill_missing_weather_condition_from_fallback(weather, lat, lon)
+                except Exception as condition_fallback_error:
+                    app.logger.warning("Không bổ sung được tình trạng từ MET Norway tại %s: %s",
+                                       name, condition_fallback_error)
                 store_weather_result(slot, lat, lon, weather)
                 results[name] = weather
                 cache_flags[name] = False
@@ -802,7 +830,13 @@ def resolve_weather_targets(
                 def fetch_one(target: tuple[str, float, float]):
                     name, lat, lon = target
                     payload = open_meteo_batch_request([(lat, lon)])[0]
-                    return name, lat, lon, normalize_open_meteo(payload, lat, lon)
+                    weather = normalize_open_meteo(payload, lat, lon)
+                    try:
+                        weather = fill_missing_weather_condition_from_fallback(weather, lat, lon)
+                    except Exception as condition_fallback_error:
+                        app.logger.warning("Không bổ sung được tình trạng từ MET Norway tại %s: %s",
+                                           name, condition_fallback_error)
+                    return name, lat, lon, weather
 
                 with ThreadPoolExecutor(max_workers=min(4, len(retry_targets))) as pool:
                     futures = {pool.submit(fetch_one, target): target for target in retry_targets}
