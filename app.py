@@ -1,13 +1,13 @@
 """Ứng dụng Flask: Bản đồ trường THPT và thời tiết đến trường ở Bình Dương.
 
-WebApp hiển thị linh hoạt một hoặc hai vị trí, chỉ sử dụng Open-Meteo:
+WebApp hiển thị linh hoạt một hoặc hai vị trí, ưu tiên Open-Meteo và tự động dự phòng MET Norway:
 - Vị trí GPS của học sinh.
 - Trường học đang được chọn.
 
-Thời tiết lấy từ Open-Meteo theo GPS. Khi API lỗi/hết quota, ứng dụng hiển thị
-dữ liệu Open-Meteo gần nhất có ghi nhãn cũ; HTTP 429 được khóa đến ngày kế tiếp
-để tránh retry làm tiêu hao request. Chu kỳ kiểm tra 5 phút không phải chu kỳ
-cập nhật của mô hình khí tượng.
+Thời tiết lấy theo GPS: ưu tiên Open-Meteo, tự chuyển sang MET Norway khi Open-Meteo lỗi/hết quota.
+Dữ liệu thành công được lưu cache xuống đĩa; nếu cả hai nguồn lỗi, hiển thị dữ liệu gần nhất
+với nhãn thời gian rõ ràng. Không thể bảo đảm 100% khi mọi nhà cung cấp hoặc mạng đều gián đoạn.
+Chu kỳ kiểm tra 5 phút không phải chu kỳ cập nhật của mô hình khí tượng.
 """
 
 from __future__ import annotations
@@ -35,8 +35,11 @@ from flask import Flask, jsonify, render_template, request, send_from_directory
 
 ROOT = Path(__file__).resolve().parent
 DATA_FILE = ROOT / "data" / "schools.json"
+WEATHER_DISK_CACHE_FILE = ROOT / "data" / "weather_cache.json"
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+MET_NO_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
+MET_NO_TIMEOUT_SECONDS = 8.0
 OPEN_METEO_TIMEOUT_SECONDS = 7.0
 # Khi Open-Meteo hết quota ngày, giữ dữ liệu gần nhất tối đa 24 giờ
 # và luôn gắn nhãn dữ liệu cũ để giao diện không hiểu nhầm là dữ liệu trực tiếp.
@@ -91,6 +94,7 @@ DATA_LOCK = threading.RLock()
 WEATHER_CACHE_LOCK = threading.RLock()
 WEATHER_CACHE: dict[tuple[str, float, float], dict[str, Any]] = {}
 LAST_GOOD_WEATHER: dict[tuple[float, float], dict[str, Any]] = {}
+WEATHER_DISK_CACHE_LOADED = False
 
 DATA_CACHE: dict[str, Any] | None = None
 DATA_CACHE_MTIME_NS: int | None = None
@@ -387,6 +391,107 @@ def open_meteo_batch_request(points: list[tuple[float, float]]) -> list[dict[str
     return result
 
 
+def met_no_symbol_to_wmo(symbol: str) -> tuple[int, int]:
+    """Quy đổi biểu tượng MET Norway sang mã WMO gần tương đương để dùng chung giao diện."""
+    value = (symbol or "").lower()
+    if "thunder" in value:
+        return 95, 1
+    if "snow" in value or "sleet" in value:
+        return 71, 1
+    if "rain" in value or "drizzle" in value:
+        return (61 if "light" in value else 63), 1
+    if "fog" in value:
+        return 45, 1
+    if "cloudy" in value:
+        return 3, 1
+    if "partlycloudy" in value:
+        return 2, 1
+    if "fair" in value:
+        return 1, 1
+    return 0, 1
+
+
+def met_no_request(lat: float, lon: float) -> dict[str, Any]:
+    """Nguồn dự phòng độc lập Open-Meteo: MET Norway Locationforecast."""
+    url = f"{MET_NO_URL}?{urlencode({'lat': f'{lat:.5f}', 'lon': f'{lon:.5f}'})}"
+    payload = fetch_json_source(
+        url,
+        provider="MET Norway",
+        timeout=MET_NO_TIMEOUT_SECONDS,
+        headers={
+            "Accept": "application/json",
+            # MET Norway yêu cầu User-Agent nhận diện ứng dụng; thay email nếu triển khai công khai.
+            "User-Agent": "BinhDuongSchoolWeather/1.0 (school weather web app)",
+        },
+    )
+    try:
+        series = payload["properties"]["timeseries"]
+        if not isinstance(series, list) or not series:
+            raise ValueError("timeseries rỗng")
+        now = datetime.now(timezone.utc)
+        parsed = []
+        for row in series:
+            moment = datetime.fromisoformat(str(row["time"]).replace("Z", "+00:00"))
+            parsed.append((abs((moment - now).total_seconds()), moment, row))
+        parsed.sort(key=lambda item: item[0])
+        _, source_time, current_row = parsed[0]
+        details = current_row["data"]["instant"]["details"]
+        next_data = current_row["data"].get("next_1_hours", {}).get("details", {})
+        symbol = (current_row["data"].get("next_1_hours", {}).get("summary", {}).get("symbol_code")
+                  or current_row["data"].get("next_6_hours", {}).get("summary", {}).get("symbol_code") or "")
+        code, is_day = met_no_symbol_to_wmo(symbol)
+        descriptor = weather_description(code, is_day)
+        forecast = []
+        for _, moment, row in parsed:
+            if moment <= source_time:
+                continue
+            d = row["data"]["instant"]["details"]
+            summary = row["data"].get("next_1_hours", {}).get("summary", {})
+            fcode, fday = met_no_symbol_to_wmo(summary.get("symbol_code", ""))
+            fdesc = weather_description(fcode, fday)
+            forecast.append({
+                "time": moment.astimezone(VIETNAM_TZ).isoformat(timespec="minutes"),
+                "temperature_c": finite_or_none(d.get("air_temperature")),
+                "apparent_temperature_c": None,
+                "humidity_percent": finite_or_none(d.get("relative_humidity")),
+                "precipitation_probability_percent": None,
+                "precipitation_mm": finite_or_none(row["data"].get("next_1_hours", {}).get("details", {}).get("precipitation_amount")),
+                "wind_speed_kmh": (finite_or_none(d.get("wind_speed")) or 0) * 3.6,
+                "weather_code": fcode,
+                "is_day": fday,
+                "condition": fdesc["label"],
+                "icon": fdesc["icon"],
+            })
+            if len(forecast) == 2:
+                break
+        return {
+            "provider": {"name": "MET Norway", "url": "https://www.met.no/en", "is_fallback": True},
+            "fetched_at": iso_local(datetime.now(VIETNAM_TZ)),
+            "model_updated_at": None,
+            "stale": False,
+            "coordinates": {"requested_lat": round(lat, 6), "requested_lon": round(lon, 6),
+                            "model_lat": None, "model_lon": None, "elevation_m": finite_or_none(details.get(" altitude"))},
+            "source_time": source_time.astimezone(VIETNAM_TZ).isoformat(timespec="minutes"),
+            "timezone": "Asia/Ho_Chi_Minh",
+            "current": {
+                "temperature_c": finite_or_none(details.get("air_temperature")),
+                "apparent_temperature_c": None,
+                "humidity_percent": finite_or_none(details.get("relative_humidity")),
+                "precipitation_probability_percent": None,
+                "precipitation_mm": finite_or_none(next_data.get("precipitation_amount")),
+                "rain_mm": finite_or_none(next_data.get("precipitation_amount")),
+                "wind_speed_kmh": (finite_or_none(details.get("wind_speed")) or 0) * 3.6,
+                "wind_direction_degrees": finite_or_none(details.get("wind_from_direction")),
+                "weather_code": code, "is_day": is_day,
+                "condition": descriptor["label"], "icon": descriptor["icon"],
+            },
+            "forecast": forecast,
+            "units": {"temperature": "°C", "humidity": "%", "precipitation": "mm", "wind_speed": "km/h"},
+        }
+    except (KeyError, IndexError, TypeError, ValueError) as error:
+        raise WeatherProviderError("MET Norway", "MET Norway trả dữ liệu không hợp lệ", str(error)) from error
+
+
 def hourly_row(hourly: dict[str, Any], index: int) -> dict[str, Any]:
     def item(name: str) -> Any:
         values = hourly.get(name)
@@ -490,21 +595,81 @@ def last_good_key(lat: float, lon: float) -> tuple[float, float]:
     return (round(lat, 5), round(lon, 5))
 
 
+def _load_weather_disk_cache_locked() -> None:
+    """Nạp cache gần nhất từ đĩa một lần để không mất dữ liệu sau khi restart."""
+    global WEATHER_DISK_CACHE_LOADED
+    if WEATHER_DISK_CACHE_LOADED:
+        return
+    WEATHER_DISK_CACHE_LOADED = True
+    try:
+        raw = json.loads(WEATHER_DISK_CACHE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return
+        now = datetime.now(VIETNAM_TZ)
+        for row in raw[-500:]:
+            if not isinstance(row, dict):
+                continue
+            coords = row.get("coordinates")
+            weather = row.get("weather")
+            saved_text = row.get("saved_at")
+            if not isinstance(coords, list) or len(coords) != 2 or not isinstance(weather, dict):
+                continue
+            try:
+                key = (round(float(coords[0]), 5), round(float(coords[1]), 5))
+                saved_at = datetime.fromisoformat(str(saved_text))
+                if saved_at.tzinfo is None:
+                    saved_at = saved_at.replace(tzinfo=VIETNAM_TZ)
+            except (TypeError, ValueError):
+                continue
+            if now - saved_at <= timedelta(minutes=LAST_GOOD_MAX_AGE_MINUTES):
+                LAST_GOOD_WEATHER[key] = {"weather": weather, "saved_at": saved_at}
+    except FileNotFoundError:
+        return
+    except Exception as error:
+        app.logger.warning("Không đọc được cache thời tiết trên đĩa: %s", error)
+
+
+def _persist_weather_disk_cache_locked() -> None:
+    """Ghi cache nguyên tử; lỗi ghi cache không làm hỏng phản hồi thời tiết."""
+    try:
+        WEATHER_DISK_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        rows = []
+        for (lat, lon), entry in list(LAST_GOOD_WEATHER.items())[-500:]:
+            rows.append({
+                "coordinates": [lat, lon],
+                "saved_at": entry["saved_at"].isoformat(),
+                "weather": entry["weather"],
+            })
+        fd, temp_name = tempfile.mkstemp(prefix="weather-cache-", suffix=".tmp", dir=str(WEATHER_DISK_CACHE_FILE.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(rows, handle, ensure_ascii=False, separators=(",", ":"))
+            os.replace(temp_name, WEATHER_DISK_CACHE_FILE)
+        finally:
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
+    except Exception as error:
+        app.logger.warning("Không ghi được cache thời tiết xuống đĩa: %s", error)
+
+
 def store_weather_result(slot: datetime, lat: float, lon: float, weather: dict[str, Any]) -> None:
     slot_key = weather_cache_key(slot, lat, lon)
     latest_key = last_good_key(lat, lon)
     saved = copy.deepcopy(weather)
     with WEATHER_CACHE_LOCK:
+        _load_weather_disk_cache_locked()
         WEATHER_CACHE[slot_key] = saved
         LAST_GOOD_WEATHER[latest_key] = {
             "weather": copy.deepcopy(saved),
             "saved_at": datetime.now(VIETNAM_TZ),
         }
+        _persist_weather_disk_cache_locked()
 
 
 def latest_good_weather(lat: float, lon: float) -> dict[str, Any] | None:
     key = last_good_key(lat, lon)
     with WEATHER_CACHE_LOCK:
+        _load_weather_disk_cache_locked()
         entry = LAST_GOOD_WEATHER.get(key)
         if not isinstance(entry, dict):
             return None
@@ -631,6 +796,21 @@ def resolve_weather_targets(
     if missing and quota_blocked:
         events.append("Đang dùng dữ liệu Open-Meteo đã lưu; API sẽ được thử lại sau khi quota ngày làm mới.")
 
+    # Fallback độc lập: không phụ thuộc quota của Open-Meteo.
+    if missing:
+        fallback_failed: list[tuple[str, float, float]] = []
+        for name, lat, lon in missing:
+            try:
+                weather = met_no_request(lat, lon)
+                store_weather_result(slot, lat, lon, weather)
+                results[name] = weather
+                cache_flags[name] = False
+                events.append("Open-Meteo không khả dụng; đang lấy thời tiết từ MET Norway.")
+            except Exception as fallback_error:
+                app.logger.warning("MET Norway fallback lỗi tại %s: %s", name, fallback_error)
+                fallback_failed.append((name, lat, lon))
+        missing = fallback_failed
+
     for name, lat, lon in missing:
         stale = latest_good_weather(lat, lon)
         if stale is not None and stale.get("provider", {}).get("name") == "Open-Meteo":
@@ -670,7 +850,7 @@ def health():
             "service": "binh-duong-school-weather-map",
             "version": data.get("metadata", {}).get("version", "1.0.0"),
             "school_count": len(data["schools"]),
-            "weather_provider": "Open-Meteo",
+            "weather_provider": "Open-Meteo (primary) + MET Norway (fallback)",
             "weather_interval_minutes": WEATHER_INTERVAL_MINUTES,
         }
     )
@@ -844,7 +1024,7 @@ def weather_info():
             })),
             "url": "https://open-meteo.com/",
             "type": "Dữ liệu mô hình thời tiết gần thời gian thực và dự báo",
-            "note": "Dữ liệu mô hình Open-Meteo theo tọa độ GPS. Khi hết quota HTTP 429, ứng dụng tạm ngừng gọi API đến ngày kế tiếp và hiển thị dữ liệu Open-Meteo đã lưu có ghi rõ thời gian.",
+            "note": "Ưu tiên Open-Meteo; tự chuyển sang MET Norway khi nguồn chính lỗi hoặc hết quota. Nếu cả hai nguồn gián đoạn, dùng cache gần nhất và ghi rõ thời gian.",
         },
         "provider_events": provider_events,
         "schedule": {
@@ -951,7 +1131,7 @@ def main() -> int:
     print("\n" + "=" * 76)
     print("ĐƯỜNG ĐẾN TRƯỜNG AN TOÀN - V14.1 OPEN-METEO")
     print(f"Số trường: {len(data['schools'])}")
-    print("Nguồn thời tiết duy nhất: Open-Meteo")
+    print("Nguồn thời tiết: Open-Meteo (chính) + MET Norway (dự phòng)")
     print(f"Chu kỳ ứng dụng: {WEATHER_INTERVAL_MINUTES} phút, mốc gốc 00:00")
     print(f"Địa chỉ mở ứng dụng: {address}")
     print("Nhấn Ctrl+C để dừng máy chủ.")
