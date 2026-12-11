@@ -2896,13 +2896,25 @@
       return `${number.toFixed(digits)}°C`;
     }
 
+    function rainStatusText(item) {
+      const probability = metricNumber(item?.precipitation_probability_percent);
+      if (Number.isFinite(probability)) return `${Math.round(probability)}% mưa`;
+      const amount = metricNumber(item?.precipitation_mm);
+      const condition = String(item?.condition || '').toLocaleLowerCase('vi');
+      const code = metricNumber(item?.weather_code);
+      const rainCode = Number.isFinite(code) && ((code >= 51 && code <= 67) || (code >= 80 && code <= 82) || (code >= 95 && code <= 99));
+      if ((Number.isFinite(amount) && amount > 0) || rainCode || /mưa|dông|mưa phùn/.test(condition)) return 'Có mưa dự báo';
+      if (Number.isFinite(amount) && amount === 0 && !rainCode) return 'Chưa thấy mưa';
+      if (condition && !/chưa xác định|không rõ/.test(condition)) return 'Chưa thấy tín hiệu mưa';
+      return 'Chưa có dữ liệu mưa';
+    }
+
     function forecastHtml(items) {
       if (!Array.isArray(items) || !items.length) {
         return '<div class="forecast-item"><span class="forecast-time">Chưa có</span><span class="forecast-icon">–</span><div class="forecast-values"><strong>--°C</strong><span>Chưa có dự báo</span></div></div>';
       }
       return items.map(item => {
-        const probability = metricNumber(item?.precipitation_probability_percent);
-        const rainText = Number.isFinite(probability) ? `${Math.round(probability)}% mưa` : 'Chưa rõ mưa';
+        const rainText = rainStatusText(item);
         return `
           <div class="forecast-item">
             <span class="forecast-time">${escapeHtml(formatVietnamTime(item?.time))}</span>
@@ -2948,7 +2960,7 @@
       const current = weather.current || {};
       const sourceTime = formatVietnamTime(weather.source_time, true);
       const probability = metricNumber(current.precipitation_probability_percent);
-      const probabilityText = Number.isFinite(probability) ? `${Math.round(probability)}%` : '--%';
+      const probabilityText = Number.isFinite(probability) ? `${Math.round(probability)}%` : rainStatusText(current);
       const precipitation = metricNumber(current.precipitation_mm);
       const precipitationText = Number.isFinite(precipitation) ? `${precipitation.toFixed(1)} mm` : '-- mm';
       const humidity = metricNumber(current.humidity_percent);
@@ -2956,9 +2968,9 @@
       const providerName = weather?.provider?.name || 'Nguồn thời tiết';
       const isStale = weather?.stale === true;
       const chipClass = isStale ? ' stale' : '';
-      const chipText = isStale ? 'Dữ liệu Open-Meteo cũ'
+      const chipText = isStale ? `Dữ liệu ${providerName} cũ`
         : kind === 'student' && weatherDeparture()?.kind === 'home'
-          ? 'Open-Meteo · theo Nhà riêng đã lưu' : 'Open-Meteo · theo tọa độ';
+          ? `${providerName} · theo Nhà riêng đã lưu` : `${providerName} · theo tọa độ`;
       const syncText = isStale
         ? `cũ khoảng ${Number.isFinite(Number(weather?.stale_age_minutes)) ? Number(weather.stale_age_minutes).toFixed(0) : '?'} phút`
         : (location?.from_cache ? 'đã đồng bộ ở mốc này' : 'vừa đồng bộ nguồn');
@@ -2982,7 +2994,7 @@
         <div class="weather-metrics">
           <div class="weather-metric"><span>Cảm giác</span><strong>${escapeHtml(temperatureText(current.apparent_temperature_c))}</strong></div>
           <div class="weather-metric"><span>Độ ẩm</span><strong>${escapeHtml(numericText(humidity, 0, '%'))}</strong></div>
-          <div class="weather-metric"><span>Khả năng mưa (theo giờ)</span><strong>${escapeHtml(probabilityText)}</strong></div>
+          <div class="weather-metric"><span>${Number.isFinite(probability) ? 'Khả năng mưa (theo giờ)' : 'Tín hiệu mưa'}</span><strong>${escapeHtml(probabilityText)}</strong></div>
           <div class="weather-metric"><span>Lượng mưa</span><strong>${escapeHtml(precipitationText)}</strong></div>
           <div class="weather-metric"><span>Gió</span><strong>${escapeHtml(numericText(wind, 1, ' km/h'))}</strong></div>
         </div>
